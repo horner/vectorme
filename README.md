@@ -248,6 +248,20 @@ Real-time NDJSON output:
 - `filter_unknown=true` - Hide segments with unknown speakers
 - `vad=false` - Disable Voice Activity Detection (enabled by default)
 - `vad_threshold` - VAD speech probability threshold (default: 0.5)
+- `diarization_mode` - `coarse` (default, fast streaming) or `ts_vad` (NeMo MSDD, more accurate)
+
+### TS-VAD Mode (NeMo MSDD)
+
+For higher accuracy diarization, use `diarization_mode=ts_vad` which runs NVIDIA NeMo's Multi-Scale Diarization Decoder:
+
+```bash
+curl -X POST http://localhost:3120/v1/audio/transcriptions \
+  -F "file=@conversation.m4a" \
+  -F "response_format=diarized_json" \
+  -F "diarization_mode=ts_vad"
+```
+
+**Requirements:** Install NeMo with `pip install nemo_toolkit[asr]`. Models are downloaded automatically on first use.
 
 ## About ECAPA-TDNN
 

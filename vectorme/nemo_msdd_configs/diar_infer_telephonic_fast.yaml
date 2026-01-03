@@ -1,0 +1,73 @@
+# NeMo MSDD Diarization Configuration (Telephonic) - FAST MODE
+# Reduced scales for faster CPU processing (quality tradeoff)
+#
+# Full config uses 5 scales and takes 10+ hours on CPU for 1 minute of audio.
+# This config uses 2 scales and should complete in ~10-15 minutes on CPU.
+
+name: "ClusterDiarizer"
+num_workers: 0
+sample_rate: 16000
+batch_size: 1
+verbose: False
+
+diarizer:
+  manifest_filepath: null  # Set at runtime
+  out_dir: null            # Set at runtime
+
+  oracle_vad: False
+  collar: 0.25
+  ignore_overlap: True
+
+  # VAD Configuration
+  vad:
+    model_path: vad_marblenet
+    external_vad_manifest: null
+    parameters:
+      window_length_in_sec: 2.0
+      shift_length_in_sec: 0.2
+      smoothing: False
+      overlap: 0.5
+      onset: 0.05
+      offset: 0.05
+      pad_onset: 0.1
+      pad_offset: 0.0
+      min_duration_on: 0.2
+      min_duration_off: 0.05
+      filter_speech_first: True
+
+  # Speaker Embeddings (REDUCED scales for CPU)
+  speaker_embeddings:
+    model_path: ecapa_tdnn
+    parameters:
+      # Only 2 scales instead of 5 - much faster but less accurate
+      window_length_in_sec: [2.0, 1.0]
+      shift_length_in_sec: [0.5, 0.5]
+      multiscale_weights: [1.0, 1.0]
+      save_embeddings: True
+
+  # Clustering
+  clustering:
+    parameters:
+      oracle_num_speakers: False
+      max_num_speakers: 10
+      max_rp_threshold: 0.25
+      sparse_search_volume: 30
+      maj_vote_spk_count: False
+      chunk_cluster_count: 50
+      embeddings_per_chunk: 10000
+
+  # MSDD (Multi-Scale Diarization Decoder) Refinement
+  msdd_model:
+    model_path: diar_msdd_telephonic
+    parameters:
+      use_speaker_model_from_ckpt: True
+      infer_batch_size: 25
+      sigmoid_threshold: [0.60]
+      seq_eval_mode: False
+      split_infer: True
+      diar_window_length: 50
+      overlap_infer_spk_limit: 0
+
+  # ASR disabled - diarization only
+  asr:
+    model_path: null
