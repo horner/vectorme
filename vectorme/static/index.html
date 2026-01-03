@@ -741,6 +741,12 @@
             const [segmentSimilarities, setSegmentSimilarities] = useState({}); // {"start-end": similarity}
             const [identifyingSegment, setIdentifyingSegment] = useState(null); // segment being identified
             const [segmentIdentifications, setSegmentIdentifications] = useState({}); // {"start-end": {matches, top_match}}
+            
+            // Diarization mode: "coarse" (streaming) or "ts_vad" (NeMo MSDD)
+            // Check URL for /ts/ to pre-select ts_vad mode
+            const [diarizationMode, setDiarizationMode] = useState(() => {
+                return window.location.pathname.includes('/recording/ts/') ? 'ts_vad' : 'coarse';
+            });
 
             const waveformRef = useRef(null);
             const playbackWaveformRef = useRef(null);
@@ -1089,10 +1095,13 @@
                     const formData = new FormData();
                     formData.append('file', blob, 'recording.webm');
                     formData.append('response_format', 'diarized_json');
-                    formData.append('stream', 'true');
                     formData.append('vad', 'true');
                     formData.append('chunk_size', '2.0');
                     formData.append('chunk_hop', '0.5');
+                    
+                    // Use selected diarization mode (coarse streams, ts_vad is batch)
+                    formData.append('diarization_mode', diarizationMode);
+                    formData.append('stream', diarizationMode === 'coarse' ? 'true' : 'false');
 
                     const response = await fetch('/v1/audio/transcriptions', {
                         method: 'POST',
@@ -1103,6 +1112,21 @@
                         throw new Error(`HTTP error! status: ${response.status}`);
                     }
 
+                    // Handle TS-VAD batch response
+                    if (diarizationMode === 'ts_vad') {
+                        const result = await response.json();
+                        if (result.error) {
+                            throw new Error(result.error);
+                        }
+                        setSegments(result.segments || []);
+                        setDuration(result.duration || duration);
+                        setSpeakers(result.known_speakers || []);
+                        setStatus('ready');
+                        setStatusText('TS-VAD diarization complete');
+                        return;
+                    }
+
+                    // Handle streaming coarse response
                     const reader = response.body.getReader();
                     const decoder = new TextDecoder();
                     let buffer = '';
@@ -1176,7 +1200,7 @@
                 } finally {
                     processingRef.current = false;
                 }
-            }, [duration, speakers]);
+            }, [duration, speakers, diarizationMode]);
 
             const togglePlayback = useCallback(() => {
                 if (playbackWavesurferRef.current) {
@@ -1281,9 +1305,10 @@
             }, [fetchRecordings]);
             
             // URL routing: load recording from path on mount
+            // Supports /recording/<id> and /recording/ts/<id>
             useEffect(() => {
                 const path = window.location.pathname;
-                const match = path.match(/^\/recording\/([a-zA-Z0-9_-]+)$/);
+                const match = path.match(/^\/recording\/(?:ts\/)?([a-zA-Z0-9_-]+)$/);
                 if (match) {
                     const recordingId = match[1];
                     // Fetch recording metadata and load it
@@ -1628,13 +1653,32 @@
 
                         <div className="controls">
                             {!isRecording ? (
-                                <button 
-                                    className="btn-record" 
-                                    onClick={startRecording}
-                                    disabled={status === 'processing'}
-                                >
-                                    🎙️ Record
-                                </button>
+                                <>
+                                    <button 
+                                        className="btn-record" 
+                                        onClick={startRecording}
+                                        disabled={status === 'processing'}
+                                    >
+                                        🎙️ Record
+                                    </button>
+                                    <select
+                                        value={diarizationMode}
+                                        onChange={(e) => setDiarizationMode(e.target.value)}
+                                        style={{
+                                            padding: '8px 12px',
+                                            borderRadius: '8px',
+                                            border: '1px solid #333',
+                                            background: '#1a1a2e',
+                                            color: '#fff',
+                                            fontSize: '14px',
+                                            cursor: 'pointer'
+                                        }}
+                                        title="Diarization mode: Coarse (fast streaming) or TS-VAD (accurate batch)"
+                                    >
+                                        <option value="coarse">⚡ Coarse (Fast)</option>
+                                        <option value="ts_vad">🎯 TS-VAD (Accurate)</option>
+                                    </select>
+                                </>
                             ) : (
                                 <>
                                     <button 

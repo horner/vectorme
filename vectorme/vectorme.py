@@ -557,6 +557,230 @@ def diarize_audio_bytes(audio_bytes, classifier, torchaudio, torch, db,
             os.unlink(temp_wav)
 
 
+# ------------------- NeMo MSDD TS-VAD Diarization -------------------
+
+def nemo_msdd_diarize(wav_path, duration, db, classifier, torch, torchaudio,
+                       identify_threshold=0.5, min_segment_duration=0.3, device="cpu", verbose=False, fast=False):
+    """
+    Run NeMo MSDD diarization and map clusters to known speakers.
+    
+    Args:
+        wav_path: Path to 16kHz mono WAV file
+        duration: Audio duration in seconds
+        db: VectorDB instance for speaker matching
+        classifier: SpeechBrain ECAPA-TDNN classifier
+        torch: torch module
+        torchaudio: torchaudio module
+        identify_threshold: Minimum similarity to match a known speaker
+        min_segment_duration: Minimum segment duration to keep
+        device: Device string ("cpu", "cuda", "mps")
+        verbose: Print progress messages to stderr
+        fast: Use reduced-scale config for faster CPU processing (less accurate)
+    
+    Returns:
+        dict with mode, duration, segments, known_speakers, unknown_speakers
+    """
+    import sys
+    import time
+    start_time = time.time()
+    
+    def log(msg):
+        elapsed = time.time() - start_time
+        if verbose:
+            print(f"[TS-VAD {elapsed:6.1f}s] {msg}", file=sys.stderr, flush=True)
+    
+    log("Importing NeMo (this may take 10-30s on first run)...")
+    try:
+        from omegaconf import OmegaConf
+        from nemo.collections.asr.models import NeuralDiarizer
+    except ImportError as e:
+        raise ImportError(
+            "NeMo is required for TS-VAD diarization. Install with: pip install nemo_toolkit[asr]"
+        ) from e
+    
+    log("NeMo imported successfully")
+    work_dir = tempfile.mkdtemp(prefix="nemo_msdd_")
+    log(f"Working directory: {work_dir}")
+    
+    try:
+        # Load config from YAML
+        config_name = "diar_infer_telephonic_fast.yaml" if fast else "diar_infer_telephonic.yaml"
+        log(f"Loading config... ({'fast mode - 2 scales' if fast else 'full mode - 5 scales'})")
+        config_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "nemo_msdd_configs", config_name
+        )
+        if not os.path.exists(config_path):
+            raise FileNotFoundError(f"NeMo config not found: {config_path}")
+        
+        cfg = OmegaConf.load(config_path)
+        log(f"Config loaded from {config_path}")
+        
+        # Create manifest for NeMo
+        data_dir = os.path.join(work_dir, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        manifest_path = os.path.join(data_dir, "input_manifest.json")
+        
+        manifest_entry = {
+            "audio_filepath": wav_path,
+            "offset": 0,
+            "duration": float(duration),
+            "label": "infer",
+            "text": "-",
+            "rttm_filepath": None,
+            "uem_filepath": None,
+        }
+        with open(manifest_path, "w") as f:
+            f.write(json.dumps(manifest_entry) + "\n")
+        log(f"Manifest created: {manifest_path}")
+        
+        # Override runtime paths and device
+        cfg.num_workers = 0
+        cfg.device = device
+        cfg.diarizer.manifest_filepath = manifest_path
+        cfg.diarizer.out_dir = work_dir
+        
+        # Run NeMo diarization
+        log(f"Initializing NeuralDiarizer on {device}...")
+        diarizer = NeuralDiarizer(cfg=cfg).to(device)
+        log("NeuralDiarizer initialized. Starting diarization...")
+        diarizer.diarize()
+        log("Diarization complete!")
+        
+        # Parse RTTM output
+        log("Parsing RTTM output...")
+        rttm_dir = os.path.join(work_dir, "pred_rttms")
+        rttm_path = None
+        if os.path.isdir(rttm_dir):
+            for fn in os.listdir(rttm_dir):
+                if fn.endswith(".rttm"):
+                    rttm_path = os.path.join(rttm_dir, fn)
+                    break
+        
+        if not rttm_path:
+            raise RuntimeError("NeMo did not produce RTTM output")
+        log(f"Found RTTM: {rttm_path}")
+        
+        # Parse RTTM: SPEAKER <file> 1 <start> <dur> <NA> <NA> <speaker> <NA> <NA>
+        raw_segments = []
+        with open(rttm_path, "r") as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) >= 8 and parts[0] == "SPEAKER":
+                    start = float(parts[3])
+                    dur = float(parts[4])
+                    speaker = parts[7]
+                    if dur >= min_segment_duration:
+                        raw_segments.append({
+                            "start": round(start, 2),
+                            "end": round(start + dur, 2),
+                            "cluster": speaker
+                        })
+        log(f"Parsed {len(raw_segments)} segments from RTTM")
+        
+        # Sort and merge adjacent segments with same cluster
+        raw_segments.sort(key=lambda x: x["start"])
+        merged = []
+        for seg in raw_segments:
+            if merged and merged[-1]["cluster"] == seg["cluster"] and seg["start"] <= merged[-1]["end"] + 0.05:
+                merged[-1]["end"] = max(merged[-1]["end"], seg["end"])
+            else:
+                merged.append(seg)
+        log(f"Merged to {len(merged)} segments")
+        
+        # Load audio for speaker matching
+        log("Loading audio for speaker matching...")
+        waveform, sr = torchaudio.load(wav_path)
+        if waveform.shape[0] > 1:
+            waveform = torch.mean(waveform, dim=0, keepdim=True)
+        
+        # Collect unique clusters
+        clusters = list(set(seg["cluster"] for seg in merged))
+        log(f"Found {len(clusters)} unique speaker clusters")
+        
+        # Match each cluster to known speakers
+        cluster_to_speaker = {}
+        unknown_idx = 0
+        
+        for i, cluster in enumerate(clusters):
+            log(f"Matching cluster {i+1}/{len(clusters)}: {cluster}")
+            # Concatenate audio for this cluster (up to 10s)
+            cluster_segs = [s for s in merged if s["cluster"] == cluster]
+            pieces = []
+            total_dur = 0.0
+            for s in cluster_segs:
+                if total_dur >= 10.0:
+                    break
+                a0 = int(s["start"] * sr)
+                a1 = int(s["end"] * sr)
+                take_dur = min(s["end"] - s["start"], 10.0 - total_dur)
+                a1 = int((s["start"] + take_dur) * sr)
+                if a1 > a0:
+                    pieces.append(waveform[:, a0:a1])
+                    total_dur += take_dur
+            
+            if not pieces or total_dur < 1.0:
+                # Not enough audio to identify
+                unknown_idx += 1
+                cluster_to_speaker[cluster] = {"name": f"unknown_{unknown_idx}", "similarity": 0.0}
+                log(f"  -> Not enough audio ({total_dur:.1f}s), marked as unknown_{unknown_idx}")
+                continue
+            
+            cluster_audio = torch.cat(pieces, dim=1)
+            log(f"  Extracting embedding from {total_dur:.1f}s of audio...")
+            
+            with torch.no_grad():
+                emb = classifier.encode_batch(cluster_audio)
+                emb = emb.squeeze().cpu().numpy()
+            
+            if len(db) > 0:
+                results = db.query(emb, top_k=1)
+                if results and results[0]["similarity"] >= identify_threshold:
+                    cluster_to_speaker[cluster] = {
+                        "name": results[0]["name"],
+                        "similarity": results[0]["similarity"]
+                    }
+                    log(f"  -> Matched to '{results[0]['name']}' (similarity: {results[0]['similarity']:.3f})")
+                    continue
+            
+            unknown_idx += 1
+            cluster_to_speaker[cluster] = {"name": f"unknown_{unknown_idx}", "similarity": 0.0}
+            log(f"  -> No match found, marked as unknown_{unknown_idx}")
+        
+        # Build output segments
+        log("Building output segments...")
+        out_segments = []
+        unknown_speakers = []
+        for seg in merged:
+            mapping = cluster_to_speaker.get(seg["cluster"], {"name": None, "similarity": 0.0})
+            speaker = mapping["name"]
+            similarity = mapping["similarity"]
+            
+            if speaker and speaker.startswith("unknown_") and speaker not in unknown_speakers:
+                unknown_speakers.append(speaker)
+            
+            out_segments.append({
+                "start": seg["start"],
+                "end": seg["end"],
+                "speaker": speaker,
+                "similarity": round(similarity, 3) if similarity else None,
+                "cause": "ts_vad"
+            })
+        
+        log(f"Done! {len(out_segments)} output segments, {len(unknown_speakers)} unknown speakers")
+        return {
+            "mode": "ts_vad",
+            "duration": round(duration, 2),
+            "segments": out_segments,
+            "known_speakers": db.list_names(),
+            "unknown_speakers": unknown_speakers
+        }
+    
+    finally:
+        import shutil
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def run_server(host, port, db_path, device="cpu", recordings_path=None):
     """Run HTTP server for audio diarization."""
     from flask import Flask, request, jsonify, Response, send_from_directory, send_file
@@ -926,10 +1150,61 @@ def run_server(host, port, db_path, device="cpu", recordings_path=None):
         # VAD enabled by default for diarization, use vad=false to disable
         use_vad = request.form.get("vad", "true").lower() != "false"
         vad_threshold = float(request.form.get("vad_threshold", 0.5))
+        # Diarization mode: "coarse" (default streaming) or "ts_vad" (NeMo MSDD)
+        diarization_mode = request.form.get("diarization_mode", "coarse")
         
         try:
             if response_format == "diarized_json":
-                if stream:
+                # TS-VAD mode: use NeMo MSDD for refined diarization
+                if diarization_mode == "ts_vad":
+                    temp_input = None
+                    temp_wav = None
+                    try:
+                        # Write audio to temp file
+                        fd, temp_input = tempfile.mkstemp()
+                        os.write(fd, audio_bytes)
+                        os.close(fd)
+                        
+                        # Convert to 16kHz mono WAV
+                        fd2, temp_wav = tempfile.mkstemp(suffix='.wav')
+                        os.close(fd2)
+                        conv = subprocess.run(
+                            ['ffmpeg', '-i', temp_input, '-ar', '16000', '-ac', '1', '-y', temp_wav],
+                            capture_output=True, text=True
+                        )
+                        if conv.returncode != 0:
+                            raise RuntimeError(f"ffmpeg failed: {conv.stderr}")
+                        
+                        # Get duration
+                        wf, sr = torchaudio.load(temp_wav)
+                        dur = float(wf.shape[1] / sr)
+                        
+                        if dur < 2.0:
+                            return jsonify({"error": f"Audio too short for TS-VAD ({dur:.1f}s, need ≥2s)"}), 400
+                        
+                        result = nemo_msdd_diarize(
+                            wav_path=temp_wav,
+                            duration=dur,
+                            db=db,
+                            classifier=classifier,
+                            torch=torch,
+                            torchaudio=torchaudio,
+                            identify_threshold=threshold,
+                            device=device
+                        )
+                        return jsonify(result)
+                    except ImportError as e:
+                        return jsonify({"error": "NeMo not installed", "details": str(e)}), 400
+                    except Exception as e:
+                        import traceback
+                        traceback.print_exc()
+                        return jsonify({"error": "TS-VAD diarization failed", "details": str(e)}), 500
+                    finally:
+                        if temp_input and os.path.exists(temp_input):
+                            os.unlink(temp_input)
+                        if temp_wav and os.path.exists(temp_wav):
+                            os.unlink(temp_wav)
+                elif stream:
                     # Streaming response - NDJSON with buffering disabled
                     response = Response(
                         stream_diarization(audio_bytes, chunk_size, chunk_hop, threshold, change_threshold, filter_unknown, use_vad=use_vad, vad_threshold=vad_threshold),
@@ -1512,6 +1787,11 @@ def run_server(host, port, db_path, device="cpu", recordings_path=None):
         """Serve index.html for deep linking to recordings. Frontend handles routing."""
         return send_from_directory(static_folder, "index.html")
     
+    @app.route("/recording/ts/<recording_id>", methods=["GET"])
+    def recording_page_tsvad(recording_id):
+        """Serve index.html with TS-VAD mode pre-selected. Frontend checks URL for /ts/."""
+        return send_from_directory(static_folder, "index.html")
+    
     print(f"Starting server on {host}:{port}", file=sys.stderr)
     app.run(host=host, port=port, threaded=True)
 
@@ -1618,6 +1898,16 @@ def main():
         help="Run as HTTP server daemon"
     )
     parser.add_argument(
+        "--ts-vad",
+        action="store_true",
+        help="Use NeMo MSDD TS-VAD for accurate speaker diarization (requires nemo_toolkit)"
+    )
+    parser.add_argument(
+        "--ts-vad-fast",
+        action="store_true",
+        help="Use fast NeMo TS-VAD (2 scales instead of 5, ~10min vs 10+ hours on CPU)"
+    )
+    parser.add_argument(
         "--host",
         type=str,
         default="127.0.0.1",
@@ -1647,6 +1937,65 @@ def main():
             device = "cpu"
         
         run_server(args.host, args.port, args.db, device=device)
+        return
+
+    # Handle --ts-vad mode (NeMo MSDD diarization)
+    if args.ts_vad or args.ts_vad_fast:
+        import torch
+        import torchaudio
+        from speechbrain.inference.speaker import EncoderClassifier
+        
+        fast_mode = args.ts_vad_fast
+        
+        if args.gpu:
+            if torch.cuda.is_available():
+                device = "cuda"
+            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                device = "mps"
+            else:
+                print("Warning: No GPU available, falling back to CPU", file=sys.stderr)
+                device = "cpu"
+        else:
+            device = "cpu"
+        
+        if not args.file:
+            print("Error: --ts-vad requires --file <audio_path>", file=sys.stderr)
+            sys.exit(1)
+        
+        import time
+        cli_start = time.time()
+        
+        # Load audio to get duration
+        print(f"[{time.time()-cli_start:5.1f}s] Loading audio file...", file=sys.stderr, flush=True)
+        waveform, sr = torchaudio.load(args.file)
+        duration = waveform.shape[1] / sr
+        print(f"[{time.time()-cli_start:5.1f}s] Audio loaded: {duration:.1f}s @ {sr}Hz", file=sys.stderr, flush=True)
+        
+        # Load ECAPA-TDNN for speaker matching
+        print(f"[{time.time()-cli_start:5.1f}s] Loading ECAPA-TDNN model on {device}...", file=sys.stderr, flush=True)
+        classifier = EncoderClassifier.from_hparams(
+            source="speechbrain/spkrec-ecapa-voxceleb",
+            savedir="~/.cache/speechbrain/spkrec-ecapa-voxceleb",
+            run_opts={"device": device}
+        )
+        print(f"[{time.time()-cli_start:5.1f}s] ECAPA-TDNN loaded", file=sys.stderr, flush=True)
+        
+        db = VectorDB(args.db)
+        mode_name = "fast TS-VAD (2 scales)" if fast_mode else "TS-VAD (5 scales)"
+        print(f"[{time.time()-cli_start:5.1f}s] Starting NeMo MSDD {mode_name} on {args.file} ({duration:.1f}s)...", file=sys.stderr, flush=True)
+        print(f"[{time.time()-cli_start:5.1f}s] Known speakers in database: {len(db)}", file=sys.stderr, flush=True)
+        if not fast_mode and device == "cpu":
+            print(f"[{time.time()-cli_start:5.1f}s] WARNING: Full 5-scale mode on CPU can take 10+ HOURS.", file=sys.stderr, flush=True)
+            print(f"[{time.time()-cli_start:5.1f}s]          Use --ts-vad-fast for ~10-15 minutes on CPU.", file=sys.stderr, flush=True)
+        result = nemo_msdd_diarize(
+            args.file, duration, db, classifier, torch, torchaudio,
+            identify_threshold=args.threshold,
+            device=device,
+            verbose=True,
+            fast=fast_mode
+        )
+        print(f"[{time.time()-cli_start:5.1f}s] Done!", file=sys.stderr, flush=True)
+        print(json.dumps(result, indent=2))
         return
 
     # Initialize database

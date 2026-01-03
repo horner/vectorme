@@ -15,3 +15,19 @@ build/
 
 # Model cache (downloaded separately)
 ~/.cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+.env/
+
+# Local runtime artifacts
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage/
+
+# Local app data (if created inside repo)
+.vectorme/
